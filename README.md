@@ -127,7 +127,17 @@ commands:
 ## Requirements
 
 - macOS, Linux, or Windows
-- Shared database with the skrptiq desktop app (`~/Library/Application Support/skrptiq/data/skrptiq.db`)
+- The skrptiq desktop app, for a shared library — skrptiq reads the database the
+  app writes (`engine.db` inside the app's data directory):
+
+  | Platform | Database |
+  |----------|----------|
+  | macOS | `~/Library/Application Support/skrptiq/data/engine.db` |
+  | Linux | `~/.config/skrptiq/data/engine.db` |
+  | Windows | `%APPDATA%\skrptiq\data\engine.db` |
+
+  Without the app, skrptiq uses its own database at `~/.skrptiq/skrptiq.db` and
+  says so on startup — the two are separate stores. `--db-path` overrides both.
 - At least one AI provider configured (Anthropic, OpenAI, or Gemini)
 
 ## Licence
