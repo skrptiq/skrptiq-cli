@@ -7,8 +7,11 @@ tools — with a readline REPL and Unix pipe support.
 ## Quick Start
 
 ```sh
-# Install
-curl -fsSL https://skrptiq.com/install.sh | sh
+# Install — download the binary for your platform (see Install below for
+# other platforms and checksum verification)
+curl -fsSL -o skrptiq \
+  https://github.com/skrptiq/skrptiq-cli/releases/latest/download/skrptiq-darwin-arm64
+chmod +x skrptiq && sudo mv skrptiq /usr/local/bin/
 
 # Launch the interactive session
 skrptiq
@@ -31,25 +34,55 @@ Inside the interactive session, type naturally to chat with your AI team or use
 
 ## Install
 
-**curl (macOS / Linux):**
+**There is no one-line installer yet.** Download the binary for your platform
+from the [latest release](https://github.com/skrptiq/skrptiq-cli/releases/latest):
+
+| Platform | Asset |
+|----------|-------|
+| macOS (Apple silicon) | `skrptiq-darwin-arm64` |
+| Linux (x86-64) | `skrptiq-linux-amd64` |
+| Linux (arm64) | `skrptiq-linux-arm64` |
+| Windows (x86-64) | `skrptiq-windows-amd64.exe` |
 
 ```sh
-curl -fsSL https://skrptiq.com/install.sh | sh
+# Pick the asset for your platform
+ASSET=skrptiq-darwin-arm64
+
+curl -fsSL -o skrptiq \
+  "https://github.com/skrptiq/skrptiq-cli/releases/latest/download/$ASSET"
+
+# Verify the published checksum before running it
+curl -fsSL -o skrptiq.sha256 \
+  "https://github.com/skrptiq/skrptiq-cli/releases/latest/download/$ASSET.sha256"
+shasum -a 256 skrptiq            # compare with the value in skrptiq.sha256
+
+chmod +x skrptiq
+sudo mv skrptiq /usr/local/bin/  # or anywhere on your PATH
 ```
 
-**Go install:**
+Every release publishes a `.sha256` alongside each binary. Checking it is worth
+the one extra command.
 
-```sh
-go install github.com/skrptiq/skrptiq-cli@latest
+**`go install` does not work, and will not until the engine is published.** The
+module declares `replace github.com/skrptiq/engine => ../skrptiq-app/engine`, and
+Go refuses to install a module whose `go.mod` carries a replace directive:
+
+```
+The go.mod file for the module providing named packages contains one or
+more replace directives. It must not contain directives that would cause
+it to be interpreted differently than if it were the main module.
 ```
 
-**From source:**
+**Building from source needs the execution engine, which is not public.** The
+engine lives in a private repository and is resolved through the relative
+`replace` above, so a clone of this repository alone cannot build:
 
-```sh
-git clone https://github.com/skrptiq/skrptiq-cli.git
-cd skrptiq-cli
-go build -o skrptiq .
 ```
+github.com/skrptiq/engine: replacement directory ../skrptiq-app/engine does not exist
+```
+
+If you have access to the engine, check it out as a sibling directory
+(`../skrptiq-app`) and `go build -o skrptiq .` works as usual.
 
 ## Usage
 
@@ -99,4 +132,4 @@ commands:
 
 ## Licence
 
-Proprietary. See [skrptiq.com](https://skrptiq.com) for terms.
+Proprietary. See [skrptiq.ai/terms](https://skrptiq.ai/terms).
