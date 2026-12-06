@@ -18,25 +18,37 @@ func TestDefaultDBPath(t *testing.T) {
 		t.Errorf("expected absolute path, got %q", path)
 	}
 
-	// Should end with skrptiq.db.
-	if !strings.HasSuffix(path, "skrptiq.db") {
-		t.Errorf("expected path ending in skrptiq.db, got %q", path)
+	// CONTRACT CHANGE (GH#1448): this asserted the path ends in `skrptiq.db`.
+	// That is no longer right and asserting it would pin the defect — the app's
+	// database is `engine.db`, and `skrptiq.db` only appears when cli falls back
+	// to its own store. Either is a legitimate outcome here, so what is asserted
+	// is that it is one of the two and not some third thing.
+	base := filepath.Base(path)
+	if base != "engine.db" && base != "skrptiq.db" {
+		t.Errorf("expected engine.db (the app's) or skrptiq.db (cli's own), got %q", path)
 	}
 }
 
-func TestDefaultDBPathChecksAppSupportFirst(t *testing.T) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		t.Skip("cannot determine home directory")
-	}
-
-	appSupportDB := filepath.Join(home, "Library", "Application Support", "skrptiq", "data", "skrptiq.db")
-	if _, err := os.Stat(appSupportDB); err == nil {
-		// App support DB exists — DefaultDBPath should return it.
-		path := DefaultDBPath()
-		if path != appSupportDB {
-			t.Errorf("expected %q, got %q", appSupportDB, path)
-		}
+// RETIRED AND REPLACED (GH#1448). This test asserted that
+// `…/Application Support/skrptiq/data/skrptiq.db` is preferred, which is the
+// defect itself: that file is the PRE-MIGRATION sql.js database and the app
+// writes `engine.db`.
+//
+// AND IT COULD NEVER HAVE FAILED. Its whole body sat inside
+// `if _, err := os.Stat(appSupportDB); err == nil` — a file the current engine
+// stopped creating at migration — so it passed by doing nothing, on every run,
+// for as long as it existed. A guard whose subject never exists is not a guard.
+//
+// The behaviour it was meant to protect — the app's database is preferred when
+// present — is now in TestGH1448_TheAppsDatabaseIsUsedWhenPresent, which PLANTS
+// the file instead of hoping for it, and is paired with
+// TestGH1448_AbsenceOfTheAppsDatabaseIsAnnounced so the fallback cannot go
+// quiet again.
+func TestDefaultDBPathPrefersTheAppDatabase(t *testing.T) {
+	// Directory-independent: appDBPath must name the app's file, not the legacy
+	// one, whatever exists on the machine running the suite.
+	if path := appDBPath(); path != "" && filepath.Base(path) != "engine.db" {
+		t.Errorf("appDBPath = %q, want it to name engine.db", path)
 	}
 }
 

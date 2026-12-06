@@ -5,9 +5,11 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -115,35 +117,257 @@ func UnknownProgressEventLine(eventType string) string {
 			"the engine, and the run's own record is unchanged.", eventType)
 }
 
-// DefaultDBPath returns the database path, checking locations in order:
-//  1. ~/Library/Application Support/skrptiq/data/skrptiq.db (macOS app location)
-//  2. ~/.skrptiq/skrptiq.db (CLI default)
-func DefaultDBPath() string {
+// ── Database resolution (GH#1448) ───────────────────────────────────────────
+//
+// WHAT WAS WRONG, because the shape of it is the lesson. This resolved the
+// desktop app's database as `…/Application Support/skrptiq/data/skrptiq.db` and
+// silently fell back to `~/.skrptiq/skrptiq.db` when it was absent.
+//
+// THREE DEFECTS IN ONE FUNCTION:
+//
+//  1. THE FILENAME WAS NEVER RIGHT. The app opens
+//     `path.join(app.getPath("userData"), "data", "engine.db")`
+//     (`electron-app/src/main/engine.ts:592`). `skrptiq.db` at that location is
+//     the PRE-MIGRATION sql.js database — the shared engine names it only in
+//     `storage.FindOldDBPath()`, whose job is finding data to migrate AWAY from.
+//     So "check the desktop app's location first (shared DB)" never once
+//     succeeded on a machine running the current engine.
+//
+//  2. FINDING IT WOULD HAVE BEEN WORSE THAN MISSING IT. If that file does exist
+//     it is an un-migrated sql.js database with a different schema, and the old
+//     code would have opened it and treated it as the app's live store. The
+//     SUCCESS path of that check was the dangerous one.
+//
+//  3. IT WAS macOS-ONLY. One hardcoded `Library/Application Support`, so on
+//     Linux and Windows the shared-database check could not even be attempted
+//     and the fallback took every user. Not theoretical: beta.81 shipped Linux
+//     and Windows installers.
+//
+// AND THE SILENT FALLBACK IS THE REAL DEFECT. A wrong path that FAILED would
+// have been caught the first time anyone ran `skrptiq stats`. Instead the
+// canonical path missed, the fallback succeeded, and the user got a plausible
+// answer from the wrong database — self-ratifying, because `~/.skrptiq/skrptiq.db`
+// exists precisely because cli created it. This project's own principle:
+// "No silent divergence safety nets. A fallback to a parallel implementation
+// when the canonical path fails MASKS the failure and produces silently-different
+// output. Fail loud instead."
+//
+// ── WHERE THE PER-PLATFORM PATHS COME FROM, AND WHAT IS NOT ESTABLISHED ─────
+//
+// The three roots mirror `storage.FindOldDBPath()` in the shared engine, which
+// is the in-estate authority: it covers all three platforms and is used by the
+// engine the app itself runs. Cross-checked three ways — the app opens
+// `userData/data/engine.db` (engine.ts:592); the app's `package.json` name is
+// `skrptiq`, which is what Electron appends to appData for `userData`; and the
+// directory that exists on the development machine is
+// `~/Library/Application Support/skrptiq/data/engine.db`.
+//
+// NOT ESTABLISHED, and deliberately not guessed: whether Electron's appData
+// honours `XDG_CONFIG_HOME` or `%APPDATA%` when they point somewhere
+// non-default. Electron's shipped typings document the path NAMES and not their
+// platform defaults, so there was no local source for it. Re-implementing that
+// from memory could send cli looking where the app never writes — the exact
+// class of bug being fixed here.
+//
+//	**That residual risk is survivable only because of the loud half: if the
+//	app's database is not found, cli SAYS SO and names what it opened instead.
+//	A missed path is now reported rather than masked, which is why the notice
+//	matters more than the path.**
+
+// DBSource says which database was opened.
+type DBSource string
+
+const (
+	// DBSourceAppShared is the desktop app's database — the shared-database case.
+	DBSourceAppShared DBSource = "app"
+	// DBSourceCLILocal is cli's own database, used when the app's is absent.
+	DBSourceCLILocal DBSource = "cli"
+)
+
+// ErrLegacyAppDB reports a pre-migration sql.js database at the app's location.
+// It is a MIGRATION condition, not a shared-database hit, and it is refused
+// rather than opened: its schema is not this engine's.
+var ErrLegacyAppDB = errors.New("the desktop app's data directory holds a pre-migration database")
+
+// DBChoice records which database was resolved and everything the user must be
+// told about it. Notices is empty ONLY in the clean shared-database case.
+type DBChoice struct {
+	Path    string
+	Source  DBSource
+	AppPath string
+	Notices []string
+}
+
+// appUserDataDir returns the desktop app's userData directory for this platform.
+// Mirrors storage.FindOldDBPath()'s roots; see the note above on what is and is
+// not established about Electron's path resolution.
+func appUserDataDir() string {
 	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	return appUserDataDirFor(runtime.GOOS, home)
+}
+
+// appUserDataDirFor is appUserDataDir with the platform and home passed in.
+//
+// SPLIT OUT SO ALL THREE PLATFORMS CAN BE TESTED, not just the one the suite
+// happens to run on. The previous version switched on `runtime.GOOS` inline,
+// which is exactly why its macOS-only hardcoding survived: there was no way to
+// assert the Linux or Windows branch, so there was nothing to notice when they
+// did not exist.
+func appUserDataDirFor(goos, home string) string {
+	if home == "" {
+		return ""
+	}
+	switch goos {
+	case "darwin":
+		return filepath.Join(home, "Library", "Application Support", "skrptiq")
+	case "windows":
+		return filepath.Join(home, "AppData", "Roaming", "skrptiq")
+	default:
+		// Linux and other unix. `.config` is the XDG default.
+		return filepath.Join(home, ".config", "skrptiq")
+	}
+}
+
+// appDBPath is the database the desktop app actually opens.
+func appDBPath() string {
+	dir := appUserDataDir()
+	if dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, "data", "engine.db")
+}
+
+// legacyAppDBPath is the pre-migration sql.js database. Detected to be REFUSED,
+// never opened.
+func legacyAppDBPath() string {
+	dir := appUserDataDir()
+	if dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, "data", "skrptiq.db")
+}
+
+// cliLocalDBPath is cli's own database, for users without the desktop app.
+func cliLocalDBPath() string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	return filepath.Join(home, ".skrptiq", "skrptiq.db")
+}
+
+// ResolveDB decides which database to open and what to tell the user.
+//
+// ORDER AND ITS REASONS:
+//  1. the app's `engine.db` — the shared-database case, and the only silent one.
+//  2. a legacy `skrptiq.db` at the app's location — REFUSED with ErrLegacyAppDB.
+//  3. cli's own database — legitimate, and ANNOUNCED.
+//
+// EXISTING CLI DATA IS NAMED, NOT MIGRATED, and that is a deliberate choice.
+// When the app's database is used while a CLI-local one also holds rows, those
+// rows are not silently stranded — the path and size are reported so the user
+// can reach them with --db-path. Merging two SQLite databases with independent
+// histories needs conflict rules that a correctness fix has no business
+// inventing, and doing it silently would be this same defect pointed the other
+// way: a plausible result from data the user never agreed to move.
+func ResolveDB() (DBChoice, error) {
+	appPath := appDBPath()
+	if appPath == "" {
+		return DBChoice{}, fmt.Errorf("cannot find home directory — unable to locate database")
+	}
+
+	choice := DBChoice{AppPath: appPath}
+
+	if _, err := os.Stat(appPath); err == nil {
+		choice.Path = appPath
+		choice.Source = DBSourceAppShared
+		// Shared-database case. The one notice that can still apply: CLI-local
+		// data that is now unreachable without --db-path.
+		if local := cliLocalDBPath(); local != "" && local != appPath {
+			if fi, serr := os.Stat(local); serr == nil && fi.Size() > 0 {
+				choice.Notices = append(choice.Notices, fmt.Sprintf(
+					"using the desktop app's database; a separate cli database at %s (%d bytes) "+
+						"is NOT being used and was not migrated — open it with --db-path %s if you need it",
+					local, fi.Size(), local))
+			}
+		}
+		return choice, nil
+	}
+
+	// A legacy sql.js database at the app's location is refused, not opened.
+	if legacy := legacyAppDBPath(); legacy != "" {
+		if _, err := os.Stat(legacy); err == nil {
+			return DBChoice{AppPath: appPath}, fmt.Errorf(
+				"%w: %s\n\n"+
+					"  That file is the pre-migration sql.js database, not the engine's store, so its\n"+
+					"  schema is not one this binary can read. It is refused rather than opened.\n\n"+
+					"  Open the desktop app once to migrate it — the app writes %s — or point cli at a\n"+
+					"  database explicitly with --db-path.",
+				ErrLegacyAppDB, legacy, appPath)
+		}
+	}
+
+	local := cliLocalDBPath()
+	if local == "" {
+		return DBChoice{}, fmt.Errorf("cannot find home directory — unable to locate database")
+	}
+	choice.Path = local
+	choice.Source = DBSourceCLILocal
+	choice.Notices = append(choice.Notices, fmt.Sprintf(
+		"the desktop app's database was not found at %s, so cli is using its own database at %s. "+
+			"These are SEPARATE stores: workflows and runs here will not appear in the app.",
+		appPath, local))
+	return choice, nil
+}
+
+// DefaultDBPath returns the path ResolveDB would open.
+//
+// IT DISCARDS THE NOTICES, so it must not be used to open a database — the
+// notices are the point of GH#1448. Open() calls ResolveDB directly. This
+// remains for callers that only need a location to display.
+func DefaultDBPath() string {
+	choice, err := ResolveDB()
 	if err != nil {
 		return ""
 	}
-
-	// Check the desktop app's location first (shared DB).
-	appSupport := filepath.Join(home, "Library", "Application Support", "skrptiq", "data", "skrptiq.db")
-	if _, err := os.Stat(appSupport); err == nil {
-		return appSupport
-	}
-
-	return filepath.Join(home, ".skrptiq", "skrptiq.db")
+	return choice.Path
 }
 
 // App is the CLI's handle to the engine.
 type App struct {
 	DB  *storage.DB
 	Hub *hubapi.Client
+	// DBInfo records WHICH database was opened and why (GH#1448). Zero-valued
+	// when the caller supplied an explicit path, because then there was no
+	// resolution to report.
+	DBInfo DBChoice
 }
 
 // Open opens the engine database at the given path.
-// If path is empty, uses DefaultDBPath().
+// If path is empty, the database is resolved by ResolveDB and anything the user
+// must be told about that choice is written to stderr before it is opened.
 func Open(path string) (*App, error) {
+	var choice DBChoice
 	if path == "" {
-		path = DefaultDBPath()
+		// ResolveDB, NOT DefaultDBPath: the notices and the legacy refusal are the
+		// whole of GH#1448, and DefaultDBPath throws both away.
+		var err error
+		choice, err = ResolveDB()
+		if err != nil {
+			return nil, err
+		}
+		path = choice.Path
+
+		// LOUD, to stderr, before anything is opened. A library writing to stderr
+		// is a trade made on purpose: the defect being fixed was silence, and a
+		// notice a caller must remember to print is a notice that goes unprinted.
+		// stdout is left clean so `--json` and pipes are unaffected.
+		for _, n := range choice.Notices {
+			fmt.Fprintf(os.Stderr, "  ⚠ %s\n", n)
+		}
 	}
 	if path == "" {
 		return nil, fmt.Errorf(
@@ -172,8 +396,9 @@ func Open(path string) (*App, error) {
 				"  Detail: %w", path, err)
 	}
 	return &App{
-		DB:  db,
-		Hub: hubapi.NewClient(db),
+		DB:     db,
+		Hub:    hubapi.NewClient(db),
+		DBInfo: choice,
 	}, nil
 }
 
