@@ -68,8 +68,27 @@ const (
 	altBuiltin = 2
 )
 
-// setupRoutedDB stores the routed skill in a workflow and puts a stub `summarise` on PATH.
+// setupRoutedDB stores the routed skill in a workflow, declares `summarise` in the workspace
+// manifest's local_commands, and puts a stub `summarise` on PATH.
 func setupRoutedDB(t *testing.T) string {
+	t.Helper()
+	return setupRoutedDBWith(t, routedSkill, true)
+}
+
+// setupRoutedDBWith is setupRoutedDB for any contracted skill source, with the local-command
+// declaration under the caller's control.
+//
+// THE ALLOWLIST (app b690995). The engine admits a contracted `local_tool` alternative only if its
+// command is declared in the skrpt's manifest `local_commands` — at selection
+// (`not_in_local_commands`) and again in the executor. This fixture's skill has no namespace, so
+// the governing manifest is the WORKSPACE one: `skrptiq.yaml` under the WORKSPACE_PATH setting.
+// declareTool=false writes that manifest WITHOUT `summarise`, which is the security property: an
+// undeclared tool is excluded even when it is on PATH and would otherwise win.
+//
+// THE PROVIDER. LLM_PROVIDER is set to a KEYED provider and no key is stored, so the LLM
+// alternative is unavailable (`no_provider_key`) and cannot run at all. The engine's default,
+// claude-cli, is KEYLESS — left unset, the LLM alternative would be available and could be chosen.
+func setupRoutedDBWith(t *testing.T, skillSrc string, declareTool bool) string {
 	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("the local-tool stub is a POSIX shell script")
@@ -91,7 +110,16 @@ func setupRoutedDB(t *testing.T) string {
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	nf, issue, err := parse.ParseNodeFileFromBytes([]byte(routedSkill), "skills/summarise.md", "")
+	workspace := t.TempDir()
+	manifestYAML := "name: summarise-demo\nversion: 0.0.1\nlocal_commands: []\n"
+	if declareTool {
+		manifestYAML = "name: summarise-demo\nversion: 0.0.1\nlocal_commands:\n  - command: summarise\n    purpose: summarise a document\n"
+	}
+	if err := os.WriteFile(filepath.Join(workspace, "skrptiq.yaml"), []byte(manifestYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	nf, issue, err := parse.ParseNodeFileFromBytes([]byte(skillSrc), "skills/summarise.md", "")
 	if err != nil || issue != nil {
 		t.Fatalf("the fixture must parse cleanly as app's parser sees it: err=%v issue=%+v", err, issue)
 	}
@@ -106,6 +134,12 @@ func setupRoutedDB(t *testing.T) string {
 		t.Fatalf("open: %v", err)
 	}
 	defer db.Close()
+
+	for k, v := range map[string]string{"WORKSPACE_PATH": workspace, "LLM_PROVIDER": "anthropic"} {
+		if err := db.SetSetting(k, v); err != nil {
+			t.Fatalf("set %s: %v", k, err)
+		}
+	}
 
 	wfMeta := `{"execution":[{"skill":"summarise-a-document","context":{"max_words":"20"},"bindings":{"document":{"from_input":"document"}}}]}`
 	if err := db.CreateNode("wf", "workflow", "Summarise WF", nil, nil, gateStrp(wfMeta), gateStrp("summarise-wf"), nil); err != nil {
@@ -189,6 +223,11 @@ func TestGH1467_Demo2_CostLimitLeavesLocalTool(t *testing.T) {
 	if !strings.Contains(d.Alternatives[altBuiltin].Reason, "fail closed") {
 		t.Errorf("the built-in must be excluded fail-closed for declaring no cost: %+v", d.Alternatives[altBuiltin])
 	}
+	// No key is stored for the configured provider, so the LLM is unavailable before any limit is
+	// consulted — the row must say so, not blame the cost limit.
+	if r := d.Alternatives[altLLM].Reason; !strings.Contains(r, "no_provider_key") {
+		t.Errorf("the LLM row must read no_provider_key, got %q", r)
+	}
 	if !strings.Contains(out.Output, "local tool") {
 		t.Errorf("the local tool's output did not reach the result: %q", out.Output)
 	}
@@ -204,7 +243,7 @@ func TestGH1467_Demo3_NothingFitsIsRefusedWithTheTradeoffs(t *testing.T) {
 	}
 	for _, want := range []string{
 		"refused — no alternative fits",
-		"declares 12s, over the limit of 0.05s",
+		"unavailable: no_provider_key",
 		"declares 1s, over the limit of 0.05s",
 		"declares 0.1s, over the limit of 0.05s",
 		"max 0.05s from run",
@@ -217,8 +256,8 @@ func TestGH1467_Demo3_NothingFitsIsRefusedWithTheTradeoffs(t *testing.T) {
 		t.Errorf("--json error lost the refusal: %q", out.Error)
 	}
 	// The error's own bullet list is not printed a second time above the table.
-	if n := strings.Count(stderr, "declares 12s"); n != 1 {
-		t.Errorf("the LLM's tradeoff appears %d times; the headline must not repeat the table:\n%s", n, stderr)
+	if n := strings.Count(stderr, "declares 1s, over"); n != 1 {
+		t.Errorf("the local tool's tradeoff appears %d times; the headline must not repeat the table:\n%s", n, stderr)
 	}
 }
 
@@ -310,5 +349,73 @@ func TestGH1467_BadObjectiveFlagsAreRefused(t *testing.T) {
 	code := Run([]string{"--max-seconds", "-1", "Anything"}, "/nonexistent.db")
 	if code != ExitBadArgs {
 		t.Errorf("a bad routing flag must exit %d before touching the database, got %d", ExitBadArgs, code)
+	}
+}
+
+// THE SECURITY PROPERTY, exercised from cli (app b690995): a local tool that is NOT declared in the
+// governing manifest's local_commands is excluded — even on PATH, even when the tiebreak would rank
+// it first. Here quality would pick it (q2 over the built-in's q1); the LLM has no key; so the only
+// legitimate route is the built-in, and the tool's stub must never run.
+func TestGH1467_UndeclaredLocalToolIsExcluded(t *testing.T) {
+	db := setupRoutedDBWith(t, routedSkill, false)
+	code, out, stderr := runRouted(t, db, "--tiebreak", "quality")
+	d := onlyRoute(t, out, stderr)
+	if code != ExitOK || d.Chosen != altBuiltin {
+		t.Fatalf("exit %d chosen %d; want 0 and the built-in (%d) — an undeclared tool must not be chosen\nstderr: %s", code, d.Chosen, altBuiltin, stderr)
+	}
+	tool := d.Alternatives[altTool]
+	if tool.Verdict != "excluded" || !strings.Contains(tool.Reason, "not_in_local_commands") {
+		t.Fatalf("the undeclared tool must be excluded with not_in_local_commands, got %+v", tool)
+	}
+	if strings.Contains(out.Output, "local tool") {
+		t.Errorf("the undeclared tool's stub ran — its output reached the result: %q", out.Output)
+	}
+	if !strings.Contains(stderr, "not_in_local_commands") {
+		t.Errorf("the run output must show why the tool was excluded:\n%s", stderr)
+	}
+}
+
+// `contract:` IS THE SWITCH (app 123135a): a contracted skill with ONE alternative is still routed —
+// selected under the objective, recorded, shown — so cli must treat it as routed too. Its decision
+// is only-fit, and a limit it breaks refuses it like any other.
+const singleAltSkill = `---
+type: skill
+title: Summarise a document
+contract:
+  inputs:
+    document: { type: text, required: true }
+  output:
+    type: json
+    schema:
+      type: object
+      required: [summary]
+      properties:
+        summary: { type: string }
+capabilities:
+  - kind: builtin
+    op: local.template
+    params: { template: "{\"summary\": \"built-in: {{ step.context.document }}\"}" }
+    expected_output: json
+    declared: { seconds: 0.1, quality: 1 }
+---
+Body.
+`
+
+func TestGH1467_SingleAlternativeContractedStepRoutes(t *testing.T) {
+	db := setupRoutedDBWith(t, singleAltSkill, true)
+	code, out, stderr := runRouted(t, db)
+	d := onlyRoute(t, out, stderr)
+	if code != ExitOK || d.Chosen != 0 || d.DecidedBy != "only-fit" {
+		t.Fatalf("exit %d chosen %d decidedBy %q; want 0, 0, only-fit\nstderr: %s", code, d.Chosen, d.DecidedBy, stderr)
+	}
+	if strings.Contains(stderr, "routing flags have no effect") {
+		t.Errorf("a single-alternative contracted step IS routed; the no-effect note is wrong here:\n%s", stderr)
+	}
+
+	db2 := setupRoutedDBWith(t, singleAltSkill, true)
+	code, out, stderr = runRouted(t, db2, "--max-seconds", "0.01")
+	d = onlyRoute(t, out, stderr)
+	if code == ExitOK || d.DecidedBy != "none-fit" {
+		t.Fatalf("exit %d decidedBy %q; want non-zero and none-fit — one alternative over the limit is refused\nstderr: %s", code, d.DecidedBy, stderr)
 	}
 }

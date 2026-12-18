@@ -886,15 +886,18 @@ func (a *App) RunWorkflow(ctx context.Context, workflowID string, inputs map[str
 	)
 }
 
-// PlanRoutes reports whether any step in the plan is ROUTED — a contracted skill with two or more
-// alternatives, the only steps the engine selects among (GH#1463). Loop bodies and verifiers count:
-// they run through the same step executor. An objective on a plan for which this is false changes
-// nothing, and the caller says so rather than accepting a limit that did nothing.
+// PlanRoutes reports whether any step in the plan is ROUTED. The engine's switch is `contract:` —
+// a contracted skill is selected under the objective, recorded and output-checked even with a
+// single alternative (GH#1463 PR 2 review, app 123135a); an uncontracted step never is. Mirrors
+// ExecuteStep's own condition, `step.Contract != nil`, rather than a count of alternatives. Loop
+// bodies and verifiers count: they run through the same step executor. An objective on a plan for
+// which this is false changes nothing, and the caller says so rather than accepting a limit that
+// did nothing.
 func PlanRoutes(plan *exec.ExecutionPlan) bool {
 	if plan == nil {
 		return false
 	}
-	routed := func(s *exec.PlannedStep) bool { return s != nil && len(s.Alternatives) >= 2 }
+	routed := func(s *exec.PlannedStep) bool { return s != nil && s.Contract != nil }
 	for _, g := range plan.PositionGroups {
 		for i := range g.Steps {
 			if routed(&g.Steps[i]) {
