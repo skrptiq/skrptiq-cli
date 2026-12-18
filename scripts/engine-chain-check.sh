@@ -24,11 +24,14 @@
 # THREE INDEPENDENT CHECKS. They fail for different reasons on purpose; any
 # one alone would have missed a real case.
 #
-#   1. NO DISPATCH ARRIVED — for the App's newest release, did a
-#      `repository_dispatch` run of OUR `release.yml` happen at or after that
-#      release was published? This is the check that catches the actual GH#1079
-#      fault, and it fires even when the release carried no engine change
-#      (where check 2 is legitimately silent).
+#   1. NO DISPATCH ARRIVED — for the App's newest release that OWED a dispatch
+#      by the sender's own gate (engine/ changed since the previous tag, or a
+#      first release), did a `repository_dispatch` run of OUR `release.yml`
+#      happen at or after it was published? This is the check that catches the
+#      actual GH#1079 fault, and it fires even when the pin has been moved by
+#      hand (where check 2 is silent). It used to ask this of the newest
+#      release unconditionally, which the sender never promised: see the
+#      2026-12-18 note at the check itself.
 #
 #      IT TESTS RECEIPT AT OUR END, NOT A FILENAME AT THEIRS (GH#1192). It used
 #      to count runs of the App's `dispatch-cli-after-release.yml`, which made
@@ -126,12 +129,24 @@ command -v gh >/dev/null 2>&1 || fatal_lookup "gh is not on PATH"
 # release is a prerelease (v0.1.0-beta.NN). It would return a years-old
 # release or 404, and the watchdog would quietly compare against the wrong
 # thing. Sort the full list by publication instead.
-LATEST="$(gh api "repos/${APP_REPO}/releases" --paginate \
-  --jq '[.[] | select(.draft == false)] | sort_by(.published_at) | last | [.tag_name, .published_at] | @tsv' 2>/dev/null)"
-[ -n "$LATEST" ] || fatal_lookup "no published release found in ${APP_REPO}"
+#
+# SORTED IN THE SHELL, NOT IN --jq (GH#1079, 2026-12-18). `gh api --paginate
+# --jq` applies the expression to EACH PAGE, so the old
+# `sort_by(.published_at) | last` printed one line per page. gh pages at 100,
+# and app had 79 releases when this was found — a defect with a shelf life of
+# 21 releases, after which REL_TAG would have become a multi-line string. The
+# per-page jq now only selects and formats; the ordering happens once, over
+# everything. ISO-8601 UTC timestamps sort correctly as text.
+#
+# RELEASES is newest-first, one `published_at<TAB>tag` per line. Check 1 walks
+# it; everything else wants only the first line.
+RELEASES="$(gh api "repos/${APP_REPO}/releases" --paginate \
+  --jq '.[] | select(.draft == false) | [.published_at, .tag_name] | @tsv' 2>/dev/null | sort -r)"
+[ -n "$RELEASES" ] || fatal_lookup "no published release found in ${APP_REPO}"
+LATEST="$(printf '%s\n' "$RELEASES" | head -1)"
 
-REL_TAG="$(printf '%s' "$LATEST" | cut -f1)"
-REL_PUB="$(printf '%s' "$LATEST" | cut -f2)"
+REL_PUB="$(printf '%s' "$LATEST" | cut -f1)"
+REL_TAG="$(printf '%s' "$LATEST" | cut -f2)"
 [ -n "$REL_TAG" ] && [ -n "$REL_PUB" ] || fatal_lookup "could not parse the newest release of ${APP_REPO}"
 
 # Portable epoch parse: GNU date on the runner, BSD date when Ben runs it on macOS.
@@ -221,21 +236,84 @@ if [ "$CAN_CLAIM_DELIVERY" -eq 0 ]; then
   note ""
 else
 
-# --- check 1: did a dispatch ARRIVE at all? ---------------------------------
+# Both checks below need the App checkout (check 1 to apply the sender's gate,
+# check 2 to diff against the pin), so it is validated once, before either.
+if [ -z "${APP_CHECKOUT:-}" ] || [ ! -d "${APP_CHECKOUT}/.git" ]; then
+  fatal_lookup "APP_CHECKOUT is not a git checkout of ${APP_REPO} — checks 1 and 2 cannot run, and a skipped check is not a passed check"
+fi
+
+# --- check 1: did the dispatch that was OWED arrive? ------------------------
+#
+# WHICH RELEASE OWES A DISPATCH (GH#1079, 2026-12-18). The sender does NOT
+# dispatch on every release. Its `cli-gate` step in the App's build-macos.yml
+# sends `engine-updated` only when `engine/` differs between the release tag
+# and the previous `v*` tag (or when there is no previous tag). This check used
+# to demand a dispatch after the NEWEST release regardless, so the first App
+# release with no engine change turned it red for good: v0.1.0-beta.81
+# (2026-12-06) changed nothing under engine/, the sender logged "No engine/
+# changes since v0.1.0-beta.80 — skipping CLI dispatch.", and this watchdog
+# reported an incident on every run for twelve days while the chain was
+# working exactly as designed. A red that does not mean anything is how the
+# next real one goes unread (GH#1114).
+#
+# So the subject is now the newest release the SENDER'S OWN RULE says owed a
+# dispatch: walk releases newest-first, and stop at the first whose `engine/`
+# differs from the next-lower `v*` tag (version sort, as the sender sorts), or
+# that has no lower tag. A dispatch must have arrived at or after THAT release.
+#
+# WHAT THIS DOES NOT LOOSEN. An engine-changing release followed by any number
+# of engine-silent ones still owes its dispatch, and it is still red if none
+# came — the case a "skip releases with no engine change" shortcut would miss,
+# and the case a hand-bumped pin would hide from check 2. The rule is applied
+# here independently of whether the sender ran it, so a sender whose gate
+# broke into always-skip is caught on the first engine change.
+#
+# One known divergence, accepted: the sender sees the tags that existed when it
+# ran; this sees today's. They differ only if a LOWER-versioned tag is created
+# after a higher one, which this project's release script does not do.
+APP_TAGS="$(git -C "$APP_CHECKOUT" tag -l 'v*' --sort=-v:refname)"
+[ -n "$APP_TAGS" ] || fatal_lookup "the ${APP_REPO} checkout has no v* tags (fetch tags) — the sender's gate cannot be applied"
+
+OWED_TAG=""; OWED_PUB=""; OWED_WHY=""; NOT_OWED=""
+while IFS=$'\t' read -r r_pub r_tag; do
+  [ -n "$r_tag" ] || continue
+  git -C "$APP_CHECKOUT" rev-parse -q --verify "refs/tags/${r_tag}" >/dev/null 2>&1 \
+    || fatal_lookup "release tag ${r_tag} is not present in the ${APP_REPO} checkout (fetch tags)"
+  r_prev="$(printf '%s\n' "$APP_TAGS" | awk -v t="$r_tag" 'seen { print; exit } $0 == t { seen = 1 }')"
+  if [ -z "$r_prev" ]; then
+    OWED_TAG="$r_tag"; OWED_PUB="$r_pub"; OWED_WHY="no earlier v* tag — a first release always dispatches"
+    break
+  fi
+  git -C "$APP_CHECKOUT" diff --quiet "$r_prev" "$r_tag" -- engine/ 2>/dev/null
+  case $? in
+    0) NOT_OWED="${NOT_OWED:+$NOT_OWED, }${r_tag}" ;;
+    1) OWED_TAG="$r_tag"; OWED_PUB="$r_pub"; OWED_WHY="engine/ changed since ${r_prev}"; break ;;
+    *) fatal_lookup "could not diff engine/ between ${r_prev} and ${r_tag}" ;;
+  esac
+done <<< "$RELEASES"
+[ -n "$OWED_TAG" ] || fatal_lookup "no release of ${APP_REPO} owed a dispatch by the sender's rule — that cannot be true of a real history"
+
+OWED_EPOCH="$(to_epoch "$OWED_PUB")"
+[ -n "$OWED_EPOCH" ] || fatal_lookup "could not parse release timestamp '${OWED_PUB}'"
+OWED_AGE_HOURS=$(( ( $(date -u +%s) - OWED_EPOCH ) / 3600 ))
+
 RUNS="$(gh run list --repo "$SELF_REPO" --workflow "$RELEASE_WF" \
   --event repository_dispatch --limit 100 \
-  --json createdAt --jq "[.[] | select(.createdAt >= \"${REL_PUB}\")] | length" 2>/dev/null)"
+  --json createdAt --jq "[.[] | select(.createdAt >= \"${OWED_PUB}\")] | length" 2>/dev/null)"
 case "$RUNS" in
   ''|*[!0-9]*) fatal_lookup "could not list repository_dispatch runs of ${RELEASE_WF} in ${SELF_REPO}" ;;
 esac
 
+if [ -n "$NOT_OWED" ]; then
+  note "CHECK 1 note    — owed no dispatch: ${NOT_OWED} (engine/ unchanged from the previous tag; the sender skips these by design)."
+fi
 if [ "$RUNS" -gt 0 ]; then
-  note "CHECK 1 ok      — ${RUNS} dispatch(es) reached ${SELF_REPO} since ${REL_TAG} was published."
-elif [ "$IN_FLIGHT" -eq 1 ]; then
-  note "CHECK 1 pending — no dispatch received yet, but ${REL_TAG} is only ${AGE_HOURS}h old (grace ${GRACE_HOURS}h)."
+  note "CHECK 1 ok      — ${RUNS} dispatch(es) reached ${SELF_REPO} since ${OWED_TAG}, the newest release that owed one (${OWED_WHY})."
+elif [ "$OWED_AGE_HOURS" -lt "$GRACE_HOURS" ]; then
+  note "CHECK 1 pending — no dispatch received yet for ${OWED_TAG} (${OWED_WHY}), but it is only ${OWED_AGE_HOURS}h old (grace ${GRACE_HOURS}h)."
 else
   FAILED=1
-  err "NO DISPATCH ARRIVED: ${APP_REPO} published ${REL_TAG} ${AGE_HOURS}h ago and not one repository_dispatch has reached ${SELF_REPO}'s ${RELEASE_WF} since."
+  err "NO DISPATCH ARRIVED: ${APP_REPO} published ${OWED_TAG} ${OWED_AGE_HOURS}h ago (${OWED_WHY}, so the sender owed one) and not one repository_dispatch has reached ${SELF_REPO}'s ${RELEASE_WF} since."
   err "Nothing told this repo to build, so no CLI release can exist for that engine. This tests RECEIPT at our end, so it holds whichever workflow the App sends from — it asserts nothing about a file in a sibling repo (GH#1192)."
   err "Known cause (GH#1079): a release created under the default GITHUB_TOKEN raises no workflow-triggering event, so a sender gated on 'on: release: published' never starts. Fix belongs in ${APP_REPO}."
 fi
@@ -246,10 +324,6 @@ if [ ! -f "$PIN_FILE" ]; then
 fi
 PIN="$(tr -d '[:space:]' < "$PIN_FILE")"
 [[ "$PIN" =~ ^[0-9a-f]{40}$ ]] || fatal_lookup "${PIN_FILE} is not a 40-hex SHA (got '${PIN}')"
-
-if [ -z "${APP_CHECKOUT:-}" ] || [ ! -d "${APP_CHECKOUT}/.git" ]; then
-  fatal_lookup "APP_CHECKOUT is not a git checkout of ${APP_REPO} — check 2 cannot run, and a skipped check is not a passed check"
-fi
 
 git -C "$APP_CHECKOUT" cat-file -e "${PIN}^{commit}" 2>/dev/null \
   || fatal_lookup "pinned commit ${PIN} is not present in the ${APP_REPO} checkout"
