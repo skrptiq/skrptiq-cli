@@ -18,7 +18,7 @@ import (
 
 // runUsage is the one usage line every `run` argument failure prints, so a bad
 // invocation always says the same thing.
-const runUsage = "Usage: skrptiq run [--input key=value] [--output path] [--json] [--yes|--strict] [--gate-timeout N] [--non-interactive] <workflow>"
+const runUsage = "Usage: skrptiq run [--input key=value] [--output path] [--json] [--yes|--strict] [--gate-timeout N] [--non-interactive] [--max-seconds N] [--max-cost N] [--tiebreak quality,cost,speed] <workflow>"
 
 // inputFlag collects multiple --input k=v flags.
 type inputFlag []string
@@ -118,17 +118,30 @@ func Run(args []string, dbPath string) int {
 	// distinct, read-only objects rather than plain node rows.
 	builtins := toolobject.NewRegistry().ByPosition(plan)
 
-	result := runWorkflow(ctx, engine, node.ID, inputMap, gateMode, opts.gateTimeout, opts.nonInteractive, &lastOutput, &executionID, builtins)
+	// GH#1467 — routing. A limit on a workflow with no routed step changes nothing, and accepting it
+	// in silence would read as if it had applied; say so, then run as asked.
+	var routes []stepRoute
+	routing := routeOpts{objective: opts.objective, routed: eng.PlanRoutes(plan), routes: &routes}
+	if opts.objective != nil && !routing.routed {
+		fmt.Fprintf(os.Stderr, "Note: the routing flags have no effect — no step in %s is a contracted skill with alternatives.\n", plan.WorkflowTitle)
+	}
+
+	result := runWorkflow(ctx, engine, node.ID, inputMap, gateMode, opts.gateTimeout, opts.nonInteractive, &lastOutput, &executionID, builtins, routing)
 
 	// Output.
 	if opts.jsonOut {
-		outputJSON(os.Stdout, map[string]any{
+		out := map[string]any{
 			"workflow":    plan.WorkflowTitle,
 			"executionId": executionID,
 			"status":      result.status,
 			"output":      lastOutput,
 			"error":       result.err,
-		})
+		}
+		// Only when something routed, so an uncontracted run's JSON is unchanged.
+		if len(routes) > 0 {
+			out["routes"] = routes
+		}
+		outputJSON(os.Stdout, out)
 	} else if opts.outputPath != "" {
 		if err := os.WriteFile(opts.outputPath, []byte(lastOutput), 0644); err != nil {
 			fmt.Fprintf(os.Stderr, "Error writing output: %v\n", err)
@@ -174,8 +187,50 @@ type gateDecision struct {
 	timedOut bool
 }
 
-func runWorkflow(ctx context.Context, engine *eng.App, nodeID string, inputs map[string]string, gate gateHandling, gateTimeoutSec int, nonInteractive bool, lastOutput *string, execID *string, builtins map[int]toolobject.ToolObject) runResult {
+// routeOpts carries GH#1467's routing into runWorkflow: the run-scope objective, whether the plan
+// has any routed step (when false, no route is looked up at all — an uncontracted run does exactly
+// what it did before), and where the decisions are collected for `--json`.
+type routeOpts struct {
+	objective *exec.ObjectiveSpec
+	routed    bool
+	routes    *[]stepRoute
+}
+
+func runWorkflow(ctx context.Context, engine *eng.App, nodeID string, inputs map[string]string, gate gateHandling, gateTimeoutSec int, nonInteractive bool, lastOutput *string, execID *string, builtins map[int]toolobject.ToolObject, routing routeOpts) runResult {
 	var finalErr string
+	// refusedHeadline is set when a route was refused: the final failure line prints it instead of
+	// the full refusal, whose alternatives the route table has already shown.
+	var refusedHeadline string
+
+	// lookupRoute fetches the decision the engine recorded for a step that has just finished or
+	// failed, and keeps it for --json. A lookup that fails is KEPT as unreadable, never dropped:
+	// silence would read as "this step did not route". nil means the step did not route.
+	lookupRoute := func(evt exec.ProgressEvent, label string) *stepRoute {
+		if !routing.routed || evt.StepID == "" || *execID == "" {
+			return nil
+		}
+		d, unreadable, err := engine.StepRoute(*execID, evt.StepID)
+		if err != nil {
+			unreadable = "could not read the route decision: " + err.Error()
+		}
+		if d == nil && unreadable == "" {
+			return nil
+		}
+		sr := stepRoute{Position: evt.Position, Step: label, Route: d, Unreadable: unreadable}
+		if routing.routes != nil {
+			*routing.routes = append(*routing.routes, sr)
+		}
+		return &sr
+	}
+	printRoute := func(sr *stepRoute) {
+		switch {
+		case sr == nil:
+		case sr.Route != nil:
+			renderRoute(os.Stderr, "    ", sr.Step, sr.Route)
+		default:
+			renderRouteUnreadable(os.Stderr, "    ", sr.Step, sr.Unreadable)
+		}
+	}
 
 	// pendingGate holds the gate event the engine paused on, for the resume loop
 	// below to act on once the engine call has returned.
@@ -249,10 +304,21 @@ func runWorkflow(ctx context.Context, engine *eng.App, nodeID string, inputs map
 				}
 			}
 			fmt.Fprintln(os.Stderr, line)
+			printRoute(lookupRoute(evt, stepLabel(evt)))
 		case "step-failed":
 			chunked.Reset()
-			fmt.Fprintf(os.Stderr, "  ✗ %s: %s\n", stepLabel(evt), evt.Error)
 			finalErr = evt.Error
+			sr := lookupRoute(evt, stepLabel(evt))
+			msg := evt.Error
+			// A refused route's error already lists every alternative, and the table below states the
+			// same facts from the decision record — so above it, print only the error's headline.
+			// finalErr keeps the full text for --json.
+			if sr != nil && sr.Route != nil && sr.Route.Chosen < 0 {
+				msg, _, _ = strings.Cut(msg, "\n")
+				refusedHeadline = msg
+			}
+			fmt.Fprintf(os.Stderr, "  ✗ %s: %s\n", stepLabel(evt), msg)
+			printRoute(sr)
 		case "step-rejected":
 			chunked.Reset()
 			// RejectGate sets NodeTitle to the node ID; prefer the planner's title.
@@ -298,7 +364,7 @@ func runWorkflow(ctx context.Context, engine *eng.App, nodeID string, inputs map
 	// one decision: see internal/cli/destinations.go for why setting the first
 	// without the second would turn a working clipboard refusal into silence.
 	interactive := interactiveRun(nonInteractive)
-	cfg := eng.RunConfig{Interactive: interactive}
+	cfg := eng.RunConfig{Interactive: interactive, Objective: routing.objective}
 	if interactive {
 		cfg.OnDestinations = cliDestinationHandler(engine.DB)
 	}
@@ -336,7 +402,7 @@ func runWorkflow(ctx context.Context, engine *eng.App, nodeID string, inputs map
 			break
 		}
 
-		if _, rerr := engine.ResumeExecution(ctx, *execID, decision.input, onProgress); rerr != nil {
+		if _, rerr := engine.ResumeExecutionWithObjective(ctx, *execID, decision.input, onProgress, routing.objective); rerr != nil {
 			// Never swallow this. Discarding the resume error is what hid GH#968.
 			fmt.Fprintf(os.Stderr, "Resume failed after gate %q: %s\n", evt.NodeTitle, rerr.Error())
 			if finalErr == "" {
@@ -346,7 +412,7 @@ func runWorkflow(ctx context.Context, engine *eng.App, nodeID string, inputs map
 		}
 	}
 
-	return finalRunStatus(engine, *execID, finalErr, declined)
+	return finalRunStatusShown(engine, *execID, finalErr, refusedHeadline, declined)
 }
 
 // finalRunStatus derives the reported status and exit code from the PERSISTED
@@ -355,6 +421,13 @@ func runWorkflow(ctx context.Context, engine *eng.App, nodeID string, inputs map
 // reported completed/exit 0 with empty output, which a caller cannot tell from a
 // run that genuinely produced nothing. The database is the only honest source.
 func finalRunStatus(engine *eng.App, execID, finalErr string, declined *gateDecision) runResult {
+	return finalRunStatusShown(engine, execID, finalErr, "", declined)
+}
+
+// finalRunStatusShown is finalRunStatus with the line PRINTED for a failure overridden by shown when
+// it is non-empty (GH#1467: a refused route prints its headline, because the route table above
+// already lists every alternative). The REPORTED error stays finalErr, in full.
+func finalRunStatusShown(engine *eng.App, execID, finalErr, shown string, declined *gateDecision) runResult {
 	if execID == "" {
 		fmt.Fprintln(os.Stderr, "Execution status unknown: no execution was started.")
 		return runResult{status: "failed", err: "no execution started", exitCode: ExitFailed}
@@ -376,7 +449,10 @@ func finalRunStatus(engine *eng.App, execID, finalErr string, declined *gateDeci
 		if finalErr == "" {
 			finalErr = "execution failed"
 		}
-		fmt.Fprintf(os.Stderr, "Execution failed: %s\n", finalErr)
+		if shown == "" {
+			shown = finalErr
+		}
+		fmt.Fprintf(os.Stderr, "Execution failed: %s\n", shown)
 		return runResult{status: "failed", err: finalErr, exitCode: ExitFailed}
 	case "cancelled":
 		// A declined gate is a deliberate stop, not a crash — but it must not

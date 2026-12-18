@@ -3,6 +3,7 @@ package cli
 import (
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -64,6 +65,33 @@ func Show(args []string, dbPath string) int {
 	default:
 		fmt.Fprintf(os.Stderr, "Unknown show target: %s\nValid: node, run\n", target)
 		return ExitBadArgs
+	}
+}
+
+// printStepRoute renders one step's recorded route decision, or says it is unreadable; prints
+// nothing for a step that did not route. The record is the decision made WHEN THE RUN HAPPENED —
+// never re-derived against today's workflow.
+func printStepRoute(w io.Writer, indent string, s eng.StepDetail) {
+	switch {
+	case s.Route != nil:
+		renderRoute(w, indent, s.NodeTitle, s.Route)
+	case s.RouteUnreadable != "":
+		renderRouteUnreadable(w, indent, s.NodeTitle, s.RouteUnreadable)
+	}
+}
+
+// printRunRoutes appends a Routes section for every routed step, or nothing when none routed.
+func printRunRoutes(w io.Writer, run *eng.RunDetail) {
+	header := false
+	for _, s := range run.Steps {
+		if s.Route == nil && s.RouteUnreadable == "" {
+			continue
+		}
+		if !header {
+			fmt.Fprintln(w, "\nRoutes")
+			header = true
+		}
+		printStepRoute(w, "  ", s)
 	}
 }
 
@@ -140,7 +168,11 @@ func showRun(engine *eng.App, idPrefix, elementID string, stepNum int, stepList,
 		if elementID != "" {
 			return renderElement(os.Stdout, delivery, elementID)
 		}
-		return renderDelivery(os.Stdout, *fullID, delivery, stdoutViewport())
+		code := renderDelivery(os.Stdout, *fullID, delivery, stdoutViewport())
+		// GH#1467 — which route each contracted step took, and why. Printed only when a step routed,
+		// so an uncontracted run's delivery view is unchanged.
+		printRunRoutes(os.Stdout, run)
+		return code
 	}
 
 	// Show specific step output.
@@ -170,6 +202,7 @@ func showRun(engine *eng.App, idPrefix, elementID string, stepNum int, stepList,
 				if s.Error != "" {
 					fmt.Printf("  Error: %s\n", s.Error)
 				}
+				printStepRoute(os.Stdout, "  ", s)
 				if s.Output != "" {
 					fmt.Printf("\n%s\n", s.Output)
 				} else {
@@ -216,6 +249,7 @@ func showRun(engine *eng.App, idPrefix, elementID string, stepNum int, stepList,
 				line += " " + s.Duration
 			}
 			fmt.Println(line)
+			printStepRoute(os.Stdout, "     ", s)
 		}
 		shortID := run.ID
 		if len(shortID) > 8 {
