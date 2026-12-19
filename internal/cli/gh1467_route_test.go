@@ -411,6 +411,22 @@ func TestGH1467_SingleAlternativeContractedStepRoutes(t *testing.T) {
 	if strings.Contains(stderr, "routing flags have no effect") {
 		t.Errorf("a single-alternative contracted step IS routed; the no-effect note is wrong here:\n%s", stderr)
 	}
+	// Migration 039: a contracted step writes a record even with ONE alternative (NULL means
+	// uncontracted). `show` must read that record back like any other, in text and --json.
+	text := captureStdout(t, func() { Show([]string{"run", out.ExecutionID}, db) })
+	if !strings.Contains(text, "Routes") || !strings.Contains(text, "decided by only-fit") {
+		t.Errorf("show run must render a single-alternative step's recorded decision:\n%s", text)
+	}
+	raw := captureStdout(t, func() { Show([]string{"--json", "--steps", "run", out.ExecutionID}, db) })
+	var detail struct {
+		Steps []struct {
+			Route *exec.RouteDecision `json:"route"`
+		}
+	}
+	if err := json.Unmarshal([]byte(raw), &detail); err != nil || len(detail.Steps) != 1 ||
+		detail.Steps[0].Route == nil || detail.Steps[0].Route.DecidedBy != "only-fit" {
+		t.Errorf("show --json must carry the single-alternative record verbatim (err %v): %s", err, raw)
+	}
 
 	db2 := setupRoutedDBWith(t, singleAltSkill, true)
 	code, out, stderr = runRouted(t, db2, "--max-seconds", "0.01")

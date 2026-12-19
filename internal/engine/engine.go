@@ -920,9 +920,10 @@ func PlanRoutes(plan *exec.ExecutionPlan) bool {
 
 // DecodeRoute reads a persisted execution_steps.route_decision.
 //
-// Three states, kept apart: nil raw → (nil, "") — the step did not route; a readable record →
+// Three states, kept apart: nil raw → (nil, "") — the step is UNCONTRACTED (migration 039: NULL is
+// the zero-tax path; a contracted step writes a record even with one alternative); a readable record →
 // (decision, ""); a record that does not decode → (nil, reason). The last is NOT collapsed into the
-// first: an unreadable decision reported as "did not route" would be a false statement about the run.
+// first: an unreadable decision reported as "uncontracted" would be a false statement about the run.
 func DecodeRoute(raw *string) (*exec.RouteDecision, string) {
 	if raw == nil || *raw == "" {
 		return nil, ""
