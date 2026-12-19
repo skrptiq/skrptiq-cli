@@ -110,7 +110,7 @@ func TestGH968_AutoApprovedGate_RunsPostGateStep(t *testing.T) {
 	defer engine.Close()
 
 	var lastOutput, execID string
-	res := runWorkflow(context.Background(), engine, "wf", map[string]string{}, gateAutoApprove, 0, true, &lastOutput, &execID, nil)
+	res := runWorkflow(context.Background(), engine, "wf", map[string]string{}, gateAutoApprove, 0, true, &lastOutput, &execID, nil, routeOpts{})
 
 	if res.status != "completed" || res.exitCode != ExitOK {
 		t.Errorf("auto-approved gated run: got status=%q exit=%d, want completed/%d", res.status, res.exitCode, ExitOK)
@@ -141,7 +141,7 @@ func TestGH968_TwoSequentialGates_BothResume(t *testing.T) {
 	defer engine.Close()
 
 	var lastOutput, execID string
-	res := runWorkflow(context.Background(), engine, "wf", map[string]string{}, gateAutoApprove, 0, true, &lastOutput, &execID, nil)
+	res := runWorkflow(context.Background(), engine, "wf", map[string]string{}, gateAutoApprove, 0, true, &lastOutput, &execID, nil, routeOpts{})
 
 	if res.status != "completed" || res.exitCode != ExitOK {
 		t.Errorf("two-gate run: got status=%q exit=%d, want completed/%d", res.status, res.exitCode, ExitOK)
@@ -171,7 +171,7 @@ func TestGH968_StrictGate_DeclinesAndExitsNonZero(t *testing.T) {
 	defer engine.Close()
 
 	var lastOutput, execID string
-	res := runWorkflow(context.Background(), engine, "wf", map[string]string{}, gateStrict, 0, true, &lastOutput, &execID, nil)
+	res := runWorkflow(context.Background(), engine, "wf", map[string]string{}, gateStrict, 0, true, &lastOutput, &execID, nil, routeOpts{})
 
 	if res.exitCode == ExitOK {
 		t.Errorf("a rejected gate must not exit 0 (got status=%q exit=%d)", res.status, res.exitCode)
@@ -204,7 +204,7 @@ func TestGH968_InteractiveReject_ExitsNonZero(t *testing.T) {
 	defer restore()
 
 	var lastOutput, execID string
-	res := runWorkflow(context.Background(), engine, "wf", map[string]string{}, gateDefault, 0, true, &lastOutput, &execID, nil)
+	res := runWorkflow(context.Background(), engine, "wf", map[string]string{}, gateDefault, 0, true, &lastOutput, &execID, nil, routeOpts{})
 
 	if res.exitCode != ExitFailed {
 		t.Errorf("interactive reject exit = %d, want %d", res.exitCode, ExitFailed)
@@ -229,7 +229,7 @@ func TestGH968_GateTimeout_DeclinesWithTimeoutCode(t *testing.T) {
 	defer restore()
 
 	var lastOutput, execID string
-	res := runWorkflow(context.Background(), engine, "wf", map[string]string{}, gateDefault, 1, true, &lastOutput, &execID, nil)
+	res := runWorkflow(context.Background(), engine, "wf", map[string]string{}, gateDefault, 1, true, &lastOutput, &execID, nil, routeOpts{})
 
 	if res.exitCode != ExitTimeout {
 		t.Errorf("timed-out gate exit = %d, want %d", res.exitCode, ExitTimeout)
@@ -285,7 +285,7 @@ func TestGH968_ResumeError_SurfacesAsFailure(t *testing.T) {
 	}()
 
 	var lastOutput, execID string
-	res := runWorkflow(context.Background(), engine, "wf", map[string]string{}, gateDefault, 0, true, &lastOutput, &execID, nil)
+	res := runWorkflow(context.Background(), engine, "wf", map[string]string{}, gateDefault, 0, true, &lastOutput, &execID, nil, routeOpts{})
 
 	if res.status != "failed" || res.exitCode != ExitFailed {
 		t.Errorf("a failed resume must report failure: got status=%q exit=%d err=%q", res.status, res.exitCode, res.err)
@@ -337,7 +337,7 @@ func TestGH968_RendererParity_NoInlineResumeCallback(t *testing.T) {
 	if strings.Contains(text, "exec.ProgressEvent) {}") {
 		t.Error("run.go passes an empty ProgressEvent callback — post-gate events would be discarded (GH#968)")
 	}
-	for _, call := range []string{"engine.ResumeExecution(", "engine.RejectGate("} {
+	for _, call := range []string{"engine.ResumeExecutionWithObjective(", "engine.RejectGate("} {
 		idx := strings.Index(text, call)
 		if idx < 0 {
 			t.Errorf("%s call site missing", call)
@@ -348,7 +348,7 @@ func TestGH968_RendererParity_NoInlineResumeCallback(t *testing.T) {
 			t.Errorf("%s does not thread the shared onProgress renderer: %s", call, args)
 		}
 	}
-	if strings.Contains(text, "go engine.ResumeExecution(") {
+	if strings.Contains(text, "go engine.ResumeExecution") {
 		t.Error("run.go resumes in a detached goroutine — the process exits before the resume finishes (GH#968)")
 	}
 	if strings.Contains(text, "engine.StopExecution(") {

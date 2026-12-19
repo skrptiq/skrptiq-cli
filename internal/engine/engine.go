@@ -5,6 +5,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -602,6 +603,12 @@ type StepDetail struct {
 	// the run surfaces render. nil for authorable-node steps. Derived once here so
 	// text, --json, and the interactive views share one derivation (K-049).
 	ToolObject *toolobject.ToolObject `json:"toolObject,omitempty"`
+	// GH#1467 — the route decision the engine recorded for a CONTRACTED step when it ran (which
+	// alternative, every alternative's verdict, the objective and its scopes, what decided it), in
+	// the engine's own shape so cli and app cannot disagree about it. nil for a step that did not
+	// route; RouteUnreadable is set instead when a record exists but does not decode.
+	Route           *exec.RouteDecision `json:"route,omitempty"`
+	RouteUnreadable string              `json:"routeUnreadable,omitempty"`
 }
 
 // GetRunDetail returns a full execution with resolved node titles and steps.
@@ -676,6 +683,7 @@ func (a *App) GetRunDetail(id string) (*RunDetail, error) {
 		if obj, ok := reg.ForRunStep(builtinsByPos, d.Position, d.Provider, d.Model); ok {
 			d.ToolObject = &obj
 		}
+		d.Route, d.RouteUnreadable = DecodeRoute(s.RouteDecision)
 		details = append(details, d)
 	}
 
@@ -847,6 +855,9 @@ func (a *App) BuildPlan(workflowNodeID string) (*exec.ExecutionPlan, error) {
 type RunConfig struct {
 	Interactive    bool
 	OnDestinations func([]exec.DestinationResult)
+	// GH#1467 — the RUN scope of the routing objective (limits + tiebreak) for contracted steps.
+	// nil leaves RunOptions.Objective nil, which is exactly the call made before this field existed.
+	Objective *exec.ObjectiveSpec
 }
 
 // RunWorkflow runs a workflow. cfg declares what the caller can do; pass the zero
@@ -870,8 +881,74 @@ func (a *App) RunWorkflow(ctx context.Context, workflowID string, inputs map[str
 		&exec.RunOptions{
 			Interactive:    cfg.Interactive,
 			OnDestinations: cfg.OnDestinations,
+			Objective:      cfg.Objective,
 		},
 	)
+}
+
+// PlanRoutes reports whether any step in the plan is ROUTED. The engine's switch is `contract:` —
+// a contracted skill is selected under the objective, recorded and output-checked even with a
+// single alternative (GH#1463 PR 2 review, app 123135a); an uncontracted step never is. Mirrors
+// ExecuteStep's own condition, `step.Contract != nil`, rather than a count of alternatives. Loop
+// bodies and verifiers count: they run through the same step executor. An objective on a plan for
+// which this is false changes nothing, and the caller says so rather than accepting a limit that
+// did nothing.
+func PlanRoutes(plan *exec.ExecutionPlan) bool {
+	if plan == nil {
+		return false
+	}
+	routed := func(s *exec.PlannedStep) bool { return s != nil && s.Contract != nil }
+	for _, g := range plan.PositionGroups {
+		for i := range g.Steps {
+			if routed(&g.Steps[i]) {
+				return true
+			}
+		}
+		if g.LoopBlock != nil {
+			for i := range g.LoopBlock.Body {
+				if routed(&g.LoopBlock.Body[i]) {
+					return true
+				}
+			}
+			if routed(g.LoopBlock.VerifierStep) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// DecodeRoute reads a persisted execution_steps.route_decision.
+//
+// Three states, kept apart: nil raw → (nil, "") — the step is UNCONTRACTED (migration 039: NULL is
+// the zero-tax path; a contracted step writes a record even with one alternative); a readable record →
+// (decision, ""); a record that does not decode → (nil, reason). The last is NOT collapsed into the
+// first: an unreadable decision reported as "uncontracted" would be a false statement about the run.
+func DecodeRoute(raw *string) (*exec.RouteDecision, string) {
+	if raw == nil || *raw == "" {
+		return nil, ""
+	}
+	var d exec.RouteDecision
+	if err := json.Unmarshal([]byte(*raw), &d); err != nil {
+		return nil, fmt.Sprintf("a route decision was recorded but cannot be read: %v", err)
+	}
+	return &d, ""
+}
+
+// StepRoute returns the route decision recorded for one step of an execution, read through the
+// engine's own step reader (the same one the run views use) rather than a second query.
+func (a *App) StepRoute(executionID, stepID string) (*exec.RouteDecision, string, error) {
+	steps, err := a.DB.GetStepsByExecutionGlobal(executionID)
+	if err != nil {
+		return nil, "", err
+	}
+	for _, s := range steps {
+		if s.ID == stepID {
+			d, unreadable := DecodeRoute(s.RouteDecision)
+			return d, unreadable, nil
+		}
+	}
+	return nil, "", fmt.Errorf("step %s not found in execution %s", stepID, executionID)
 }
 
 // ResumeExecution resumes a paused execution with gate input.
@@ -879,7 +956,21 @@ func (a *App) ResumeExecution(ctx context.Context, executionID string, gateInput
 	// runOptions is nil: the CLI threads no run-secrets on RUN either (see
 	// RunWorkflow above — all RunOptions args nil), so resume resolves
 	// secrets identically. No #761-equivalent resume-secrets bug here.
-	return exec.ResumeExecution(ctx, a.DB, executionID, gateInput, onProgress, nil)
+	return a.ResumeExecutionWithObjective(ctx, executionID, gateInput, onProgress, nil)
+}
+
+// ResumeExecutionWithObjective resumes with the run's routing objective (GH#1467), so a contracted
+// step AFTER a gate is routed under the same limits the run started with. nil is exactly
+// ResumeExecution. KNOWN ENGINE GAP at app f5299ae/1e244d0: exec.ResumeExecution does not yet copy
+// RunOptions.Objective into the resumed context, so post-gate routing currently falls back to the
+// step/default scopes — and the recorded decision says so in its scopes. Threaded here so the CLI is
+// correct the moment the engine reads it; flagged on GH#1467.
+func (a *App) ResumeExecutionWithObjective(ctx context.Context, executionID string, gateInput string, onProgress exec.ProgressCallback, objective *exec.ObjectiveSpec) (string, error) {
+	var opts *exec.RunOptions
+	if objective != nil {
+		opts = &exec.RunOptions{Objective: objective}
+	}
+	return exec.ResumeExecution(ctx, a.DB, executionID, gateInput, onProgress, opts)
 }
 
 // ListDeps returns workspace dependencies from skrptiq.yaml in the given directory.

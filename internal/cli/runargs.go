@@ -4,7 +4,10 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
+
+	exec "github.com/skrptiq/engine/execution"
 )
 
 // GH#992 — Go's `flag` package stops parsing at the first non-flag argument, so
@@ -38,6 +41,10 @@ var runFlagSpec = map[string]bool{
 	"gate-timeout": true,
 	// GH#1221 — a bool, so it consumes no value.
 	"non-interactive": false,
+	// GH#1467 — the routing objective for contracted steps.
+	"max-seconds": true,
+	"max-cost":    true,
+	"tiebreak":    true,
 }
 
 // runOptions is the parsed form of `skrptiq run`'s arguments. Tests assert on
@@ -56,6 +63,44 @@ type runOptions struct {
 	// GH#1221 — declared non-interactive, which BEATS TTY detection: a CI job
 	// with a pty allocated is still nobody to ask.
 	nonInteractive bool
+	// GH#1467 — the RUN scope of the routing objective, or nil when no objective flag was given
+	// (nil is today's call, byte for byte).
+	objective *exec.ObjectiveSpec
+}
+
+// buildObjective turns the three objective flags into the engine's ObjectiveSpec.
+//
+// VALIDATION IS THE ENGINE'S, NOT A COPY. The flags are assembled into exactly the map an authored
+// `objective:` block parses to (snake_case keys) and handed to exec.ParseObjectiveSpec, so a
+// negative limit, an unknown tiebreak key or a duplicated one is refused with the engine's own
+// message. The only check made here is the one the engine cannot see: that a flag value is a number
+// at all, since the engine receives numbers, not text.
+func buildObjective(maxSeconds, maxCost, tiebreak string) (*exec.ObjectiveSpec, error) {
+	if maxSeconds == "" && maxCost == "" && tiebreak == "" {
+		return nil, nil
+	}
+	raw := map[string]interface{}{}
+	for _, f := range []struct{ flag, key, val string }{
+		{"--max-seconds", "max_seconds", maxSeconds},
+		{"--max-cost", "max_cost_usd", maxCost},
+	} {
+		if f.val == "" {
+			continue
+		}
+		n, err := strconv.ParseFloat(strings.TrimSpace(f.val), 64)
+		if err != nil {
+			return nil, fmt.Errorf("%s must be a number, got %q", f.flag, f.val)
+		}
+		raw[f.key] = n
+	}
+	if tiebreak != "" {
+		var keys []interface{}
+		for _, k := range strings.Split(tiebreak, ",") {
+			keys = append(keys, strings.TrimSpace(k))
+		}
+		raw["tiebreak"] = keys
+	}
+	return exec.ParseObjectiveSpec(raw)
 }
 
 // splitRunArgs separates flag arguments from positional ones, permitting flags
@@ -129,6 +174,9 @@ func parseRunArgs(args []string) (runOptions, *flag.FlagSet, error) {
 	// about naming a file. One flag, one meaning; --yes --non-interactive is the
 	// automated form.
 	nonInteractive := fs.Bool("non-interactive", false, "Never prompt; refuse anything that needs an answer")
+	maxSeconds := fs.String("max-seconds", "", "Routing limit for contracted steps: an alternative must declare at most N seconds")
+	maxCost := fs.String("max-cost", "", "Routing limit for contracted steps: an alternative must declare at most N US dollars")
+	tiebreak := fs.String("tiebreak", "", "Routing order among alternatives that fit: comma list of quality,cost,speed")
 
 	flagArgs, positionals, err := splitRunArgs(args)
 	if err != nil {
@@ -136,6 +184,11 @@ func parseRunArgs(args []string) (runOptions, *flag.FlagSet, error) {
 	}
 
 	if err := fs.Parse(flagArgs); err != nil {
+		return runOptions{}, fs, err
+	}
+
+	objective, err := buildObjective(*maxSeconds, *maxCost, *tiebreak)
+	if err != nil {
 		return runOptions{}, fs, err
 	}
 
@@ -148,5 +201,6 @@ func parseRunArgs(args []string) (runOptions, *flag.FlagSet, error) {
 		strict:         *strict,
 		gateTimeout:    *gateTimeout,
 		nonInteractive: *nonInteractive,
+		objective:      objective,
 	}, fs, nil
 }
